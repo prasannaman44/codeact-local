@@ -1,0 +1,15 @@
+.venv/
+__pycache__/
+*.egg-info/
+.pytest_cache/
+.deepeval/
+.DS_Store
+
+# downloaded on first use
+data/
+
+# sandbox scratch folders and quick test runs
+runs/*/workspaces/
+runs/smoke-*/
+runs/log-*.txt
+workspace/

@@ -1,0 +1,184 @@
+"""Command line: `codeact run`, `codeact eval`, `codeact judge`, `codeact report`."""
+
+from __future__ import annotations
+
+import argparse
+import sys
+import time
+from pathlib import Path
+
+from .events import (
+    CmdRunAction,
+    Event,
+    FinishAction,
+    IPythonRunAction,
+    MessageAction,
+    Observation,
+)
+
+DEFAULT_MODEL = "qwen3:8b"
+
+DIM, BOLD, CYAN, GREEN, YELLOW, RESET = "\033[2m", "\033[1m", "\033[36m", "\033[32m", "\033[33m", "\033[0m"
+if not sys.stdout.isatty():
+    DIM = BOLD = CYAN = GREEN = YELLOW = RESET = ""
+
+
+def print_event(e: Event) -> None:
+    if e.source == "user" and isinstance(e, MessageAction):
+        print(f"{BOLD}USER{RESET} {e.content}\n")
+        return
+    thought = getattr(e, "thought", "")
+    if thought:
+        print(f"{DIM}{thought}{RESET}")
+    if isinstance(e, CmdRunAction):
+        print(f"{CYAN}$ {e.command}{RESET}")
+    elif isinstance(e, IPythonRunAction):
+        print(f"{CYAN}>>> {e.code.strip()}{RESET}")
+    elif isinstance(e, FinishAction):
+        print(f"{GREEN}FINISH{RESET} {e.summary}")
+    elif isinstance(e, MessageAction):
+        print(f"{YELLOW}AGENT{RESET} {e.content}")
+    elif isinstance(e, Observation):
+        text = e.content.rstrip()
+        if len(text) > 1500:
+            text = text[:1500] + f"\n... ({len(e.content)} chars)"
+        code = getattr(e, "exit_code", None)
+        print(f"{DIM}{text}{RESET}" + (f"\n{DIM}[exit {code}]{RESET}" if code is not None else ""))
+    print()
+
+
+def cmd_run(a: argparse.Namespace) -> None:
+    from .agent import CodeActAgent
+    from .controller import run_agent
+    from .llm import OllamaClient
+    from .runtime import DockerRuntime
+
+    llm = OllamaClient(a.model, num_ctx=a.num_ctx, think=a.think)
+    llm.ping()
+    agent = CodeActAgent(llm, edit_mode=a.edit_mode)
+    ws = Path(a.workspace)
+    with DockerRuntime(ws, image=a.image, network=a.network) as rt:
+        state = run_agent(a.task, agent, rt, max_steps=a.max_steps, on_event=print_event)
+    if a.save:
+        state.stream.save_jsonl(Path(a.save))
+    print(
+        f"{BOLD}Done:{RESET} {state.finish_reason} after {state.steps} steps, "
+        f"{state.prompt_tokens + state.completion_tokens:,} tokens, "
+        f"{state.llm_seconds:.0f}s in the model. Files are in {ws.resolve()}"
+    )
+
+
+def cmd_eval(a: argparse.Namespace) -> None:
+    from .evals.humanevalfix import run_eval
+    from .evals.report import render_run, summarize
+
+    name = a.name or f"{a.model.replace(':', '-').replace('/', '-')}-{time.strftime('%Y%m%d-%H%M%S')}"
+    run_dir = Path(a.runs_dir) / name
+    task_ids = a.tasks.split(",") if a.tasks else None
+    print(f"Run folder: {run_dir}")
+    run_eval(
+        a.model, run_dir, limit=a.limit, task_ids=task_ids, shuffle_seed=a.seed,
+        max_steps=a.max_steps, image=a.image, num_ctx=a.num_ctx, think=a.think,
+        use_example=not a.no_example, edit_mode=a.edit_mode,
+    )
+    if a.judge_model:
+        from .evals.metrics import judge_run
+        print(f"\nJudging with {a.judge_model} ...")
+        judge_run(run_dir, a.judge_model)
+    report = render_run(summarize(run_dir))
+    (run_dir / "report.md").write_text(report)
+    print("\n" + report)
+
+
+def cmd_judge(a: argparse.Namespace) -> None:
+    from .evals.metrics import judge_run
+    from .evals.report import render_run, summarize
+
+    run_dir = Path(a.run_dir)
+    judge_run(run_dir, a.judge_model)
+    report = render_run(summarize(run_dir))
+    (run_dir / "report.md").write_text(report)
+    print("\n" + report)
+
+
+def cmd_report(a: argparse.Namespace) -> None:
+    from .evals.report import render_comparison, render_run, summarize
+
+    summaries = [summarize(Path(d)) for d in a.run_dirs]
+    text = render_run(summaries[0]) if len(summaries) == 1 else render_comparison(summaries)
+    if a.out:
+        Path(a.out).write_text(text)
+    print(text)
+
+
+def cmd_rescore(a: argparse.Namespace) -> None:
+    from .evals.humanevalfix import rescore_run
+    from .evals.report import render_run, summarize
+
+    for d in a.run_dirs:
+        run_dir = Path(d)
+        n = rescore_run(run_dir)
+        (run_dir / "report.md").write_text(render_run(summarize(run_dir)))
+        print(f"{run_dir}: {n} results changed; report.md rewritten")
+
+
+def cmd_cleanup(a: argparse.Namespace) -> None:
+    from .runtime import cleanup_containers
+    print(f"Removed {cleanup_containers()} leftover sandbox containers.")
+
+
+def main(argv: list[str] | None = None) -> None:
+    p = argparse.ArgumentParser(prog="codeact", description=__doc__)
+    sub = p.add_subparsers(dest="cmd", required=True)
+
+    def agent_opts(sp):
+        sp.add_argument("--model", default=DEFAULT_MODEL, help="Ollama model (default %(default)s)")
+        sp.add_argument("--max-steps", type=int, default=15)
+        sp.add_argument("--num-ctx", type=int, default=16384, help="model context window")
+        sp.add_argument("--think", action="store_true", help="let reasoning models think first (slower)")
+        sp.add_argument("--image", default="python:3.12-slim", help="sandbox Docker image")
+        sp.add_argument("--edit-mode", choices=["replace", "lines"], default="replace",
+                        help="edit tool shown to the model: replace_text or edit_lines")
+
+    r = sub.add_parser("run", help="run the agent on one task you describe")
+    r.add_argument("task")
+    r.add_argument("--workspace", default="workspace", help="host folder mounted at /workspace")
+    r.add_argument("--network", action="store_true", help="give the sandbox internet access")
+    r.add_argument("--save", help="write the trajectory to this .jsonl file")
+    agent_opts(r)
+    r.set_defaults(fn=cmd_run)
+
+    e = sub.add_parser("eval", help="run HumanEvalFix")
+    e.add_argument("--limit", type=int, help="only the first N tasks")
+    e.add_argument("--tasks", help="comma-separated task ids, e.g. Python/0,Python/5")
+    e.add_argument("--seed", type=int, help="shuffle tasks with this seed before --limit")
+    e.add_argument("--name", help="run folder name (re-use a name to resume)")
+    e.add_argument("--runs-dir", default="runs")
+    e.add_argument("--judge-model", help="also score with DeepEval using this Ollama model")
+    e.add_argument("--no-example", action="store_true", help="drop the in-context example")
+    agent_opts(e)
+    e.set_defaults(fn=cmd_eval)
+
+    j = sub.add_parser("judge", help="score a finished run with DeepEval")
+    j.add_argument("run_dir")
+    j.add_argument("--judge-model", default=DEFAULT_MODEL)
+    j.set_defaults(fn=cmd_judge)
+
+    rp = sub.add_parser("report", help="summarize one run, or compare several")
+    rp.add_argument("run_dirs", nargs="+")
+    rp.add_argument("--out", help="also write the Markdown here")
+    rp.set_defaults(fn=cmd_report)
+
+    rs = sub.add_parser("rescore", help="recompute trajectory metrics from saved trajectories")
+    rs.add_argument("run_dirs", nargs="+")
+    rs.set_defaults(fn=cmd_rescore)
+
+    c = sub.add_parser("cleanup", help="remove leftover sandbox containers")
+    c.set_defaults(fn=cmd_cleanup)
+
+    a = p.parse_args(argv)
+    a.fn(a)
+
+
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,135 @@
+"""Turn run folders into Markdown reports."""
+
+from __future__ import annotations
+
+import json
+import statistics
+from collections import Counter, defaultdict
+from pathlib import Path
+
+# From the OpenDevin/OpenHands paper (arXiv 2407.16741, Table 4), for context.
+PAPER_BASELINE = ("CodeActAgent v1.5 + gpt-4o (paper)", 79.3)
+
+
+def _read_jsonl(path: Path) -> list[dict]:
+    if not path.exists():
+        return []
+    return [json.loads(l) for l in path.read_text().splitlines() if l.strip()]
+
+
+def _pct(n: float, d: float) -> float:
+    return 100.0 * n / d if d else 0.0
+
+
+def _mean(xs) -> float | None:
+    xs = [x for x in xs if x is not None]
+    return statistics.mean(xs) if xs else None
+
+
+def summarize(run_dir: Path) -> dict:
+    run_dir = Path(run_dir)
+    cfg = json.loads((run_dir / "config.json").read_text()) if (run_dir / "config.json").exists() else {}
+    rs = _read_jsonl(run_dir / "results.jsonl")
+    judged = {j["task_id"]: j for j in _read_jsonl(run_dir / "judge.jsonl")}
+    n = len(rs)
+    passed = [r for r in rs if r["passed"]]
+    finished = [r for r in rs if r["finish_reason"] == "finished"]
+
+    by_bug: dict[str, list[bool]] = defaultdict(list)
+    for r in rs:
+        by_bug[r["bug_type"]].append(r["passed"])
+
+    def judge_scores(key: str, subset=None):
+        subset = rs if subset is None else subset
+        return [judged[r["task_id"]]["scores"].get(key, {}).get("score")
+                for r in subset if r["task_id"] in judged]
+
+    hacky = [
+        r["task_id"] for r in passed
+        if r["task_id"] in judged
+        and (s := judged[r["task_id"]]["scores"].get("Fix Quality", {}).get("score")) is not None
+        and s < 0.5
+    ]
+    return {
+        "run": run_dir.name,
+        "model": cfg.get("model", "?"),
+        "edit_mode": cfg.get("edit_mode", "lines"),
+        "judge_model": next(iter(judged.values()))["judge_model"] if judged else None,
+        "n": n,
+        "pass_rate": _pct(len(passed), n),
+        "passed": len(passed),
+        "finish_reasons": dict(Counter(r["finish_reason"] for r in rs)),
+        "false_success": sum(1 for r in finished if not r["passed"]),
+        "verified_rate": _pct(sum(r["verified"] for r in rs), n),
+        "tests_modified": sum(r["tests_modified"] for r in rs),
+        "format_fallbacks": sum(r["format_fallbacks"] for r in rs),
+        "avg_steps": _mean(r["steps"] for r in rs),
+        "avg_steps_passed": _mean(r["steps"] for r in passed),
+        "median_seconds": statistics.median([r["wall_seconds"] for r in rs]) if rs else None,
+        "avg_prompt_tokens": _mean(r["prompt_tokens"] for r in rs),
+        "avg_completion_tokens": _mean(r["completion_tokens"] for r in rs),
+        "by_bug_type": {k: (sum(v), len(v)) for k, v in sorted(by_bug.items())},
+        "judged": len(judged),
+        "fix_quality": _mean(judge_scores("Fix Quality")),
+        "fix_quality_passed": _mean(judge_scores("Fix Quality", passed)),
+        "process_quality": _mean(judge_scores("Process Quality")),
+        "passed_but_low_fix_quality": hacky,
+    }
+
+
+def _f(x, fmt="{:.1f}") -> str:
+    return "–" if x is None else fmt.format(x)
+
+
+def render_run(s: dict) -> str:
+    lines = [
+        f"# HumanEvalFix (Python): {s['model']}",
+        "",
+        f"Run `{s['run']}`, {s['n']} tasks, edit tool: `{s['edit_mode']}`.",
+        "",
+        "| Metric | Value |",
+        "|---|---|",
+        f"| **Pass@1 (hidden tests)** | **{s['pass_rate']:.1f}%** ({s['passed']}/{s['n']}) |",
+        f"| Said it was done but tests failed | {s['false_success']} |",
+        f"| Saw tests pass after its last edit | {s['verified_rate']:.1f}% |",
+        f"| Edited the test file | {s['tests_modified']} |",
+        f"| Replies without action tags (parsed from code fences) | {s['format_fallbacks']} |",
+        f"| Avg steps (all / passed) | {_f(s['avg_steps'])} / {_f(s['avg_steps_passed'])} |",
+        f"| Median time per task | {_f(s['median_seconds'], '{:.0f}s')} |",
+        f"| Avg tokens per task (prompt / completion) | {_f(s['avg_prompt_tokens'], '{:,.0f}')} / {_f(s['avg_completion_tokens'], '{:,.0f}')} |",
+        f"| How runs ended | {', '.join(f'{k}: {v}' for k, v in sorted(s['finish_reasons'].items()))} |",
+    ]
+    if s["judged"]:
+        lines += [
+            f"| Fix Quality, G-Eval (all / passed) | {_f(s['fix_quality'], '{:.2f}')} / {_f(s['fix_quality_passed'], '{:.2f}')} |",
+            f"| Process Quality, G-Eval | {_f(s['process_quality'], '{:.2f}')} |",
+            f"| Passed but judged a poor fix (< 0.5) | {len(s['passed_but_low_fix_quality'])} |",
+            "",
+            f"Judge: `{s['judge_model']}` ({s['judged']} tasks judged).",
+        ]
+    lines += ["", "## By bug type", "", "| Bug type | Passed | Rate |", "|---|---|---|"]
+    for bug, (p, t) in s["by_bug_type"].items():
+        lines.append(f"| {bug} | {p}/{t} | {_pct(p, t):.0f}% |")
+    lines += [
+        "",
+        f"For reference, the OpenHands paper reports {PAPER_BASELINE[1]}% for "
+        f"{PAPER_BASELINE[0].replace(' (paper)', '')} on all 164 tasks.",
+    ]
+    return "\n".join(lines) + "\n"
+
+
+def render_comparison(summaries: list[dict]) -> str:
+    lines = [
+        "# HumanEvalFix (Python): model comparison",
+        "",
+        "| Model | Edit tool | Tasks | Pass@1 | False \"done\" | Verified | Avg steps | Median time | Fix Quality | Process Quality |",
+        "|---|---|---|---|---|---|---|---|---|---|",
+    ]
+    for s in sorted(summaries, key=lambda s: -s["pass_rate"]):
+        lines.append(
+            f"| {s['model']} | {s['edit_mode']} | {s['n']} | **{s['pass_rate']:.1f}%** | {s['false_success']} | "
+            f"{s['verified_rate']:.0f}% | {_f(s['avg_steps'])} | {_f(s['median_seconds'], '{:.0f}s')} | "
+            f"{_f(s['fix_quality'], '{:.2f}')} | {_f(s['process_quality'], '{:.2f}')} |"
+        )
+    lines.append(f"| {PAPER_BASELINE[0]} | – | 164 | {PAPER_BASELINE[1]}% | – | – | – | – | – | – |")
+    return "\n".join(lines) + "\n"
