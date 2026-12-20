@@ -40,6 +40,15 @@ def print_event(e: Event) -> None:
     if e.source == "user" and isinstance(e, MessageAction):
         print(f"{BOLD}USER{RESET} {clean(e.content)}\n")
         return
+    from .events import AgentDelegateAction, AgentDelegateObservation
+    if isinstance(e, AgentDelegateAction):
+        print(f"{BOLD}=== HANDOFF {e.agent} -> {e.target}: {clean(e.reason)} ==={RESET}\n")
+        return
+    if isinstance(e, AgentDelegateObservation):
+        print(f"{BOLD}=== {e.target.upper()} REPORTS ({e.outcome}) ==={RESET}\n{clean(e.content)}\n")
+        return
+    if e.source == "agent" and e.agent != "coder":
+        print(f"{BOLD}[{e.agent}]{RESET}", end=" ")
     thought = getattr(e, "thought", "")
     if thought:
         print(f"{DIM}{clean(thought)}{RESET}")
@@ -61,17 +70,16 @@ def print_event(e: Event) -> None:
 
 
 def cmd_run(a: argparse.Namespace) -> None:
-    from .agent import CodeActAgent
-    from .controller import run_agent
     from .llm import OllamaClient
+    from .multiagent import make_agents, run_strategy
     from .runtime import DockerRuntime
 
     llm = OllamaClient(a.model, num_ctx=a.num_ctx, think=a.think)
     llm.ping()
-    agent = CodeActAgent(llm, edit_mode=a.edit_mode)
+    agents = make_agents(a.strategy, llm, a.edit_mode, use_example=True)
     ws = Path(a.workspace)
     with DockerRuntime(ws, image=a.image, network=a.network) as rt:
-        state = run_agent(a.task, agent, rt, max_steps=a.max_steps, on_event=print_event)
+        state = run_strategy(a.strategy, a.task, agents, rt, max_steps=a.max_steps, on_event=print_event)
         # Copy results back: plain files only, never through symlinks.
         copied = rt.download(ws)
     if a.save:
@@ -94,7 +102,7 @@ def cmd_eval(a: argparse.Namespace) -> None:
     run_eval(
         a.model, run_dir, limit=a.limit, task_ids=task_ids, shuffle_seed=a.seed,
         max_steps=a.max_steps, image=a.image, num_ctx=a.num_ctx, think=a.think,
-        use_example=not a.no_example, edit_mode=a.edit_mode,
+        use_example=not a.no_example, edit_mode=a.edit_mode, strategy=a.strategy,
     )
     if a.judge_model:
         from .evals.metrics import judge_run
@@ -154,6 +162,8 @@ def main(argv: list[str] | None = None) -> None:
         sp.add_argument("--image", default="python:3.12-slim", help="sandbox Docker image")
         sp.add_argument("--edit-mode", choices=["replace", "lines"], default="replace",
                         help="edit tool shown to the model: replace_text or edit_lines")
+        sp.add_argument("--strategy", choices=["single", "review", "rescue"], default="single",
+                        help="single agent, coder + reviewer, or coder + rescuer")
 
     r = sub.add_parser("run", help="run the agent on one task you describe")
     r.add_argument("task")

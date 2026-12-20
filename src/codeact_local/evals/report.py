@@ -54,6 +54,13 @@ def summarize(run_dir: Path) -> dict:
         "run": run_dir.name,
         "model": cfg.get("model", "?"),
         "edit_mode": cfg.get("edit_mode", "lines"),
+        "strategy": cfg.get("strategy", "single"),
+        "reviews": sum(r.get("meta", {}).get("reviews", 0) for r in rs),
+        "rejections": sum(r.get("meta", {}).get("rejections", 0) for r in rs),
+        "rejected_tasks_passed": sum(1 for r in rs if r.get("meta", {}).get("rejections") and r["passed"]),
+        "reverted_edits": sum(r.get("meta", {}).get("reverted_edits", 0) for r in rs),
+        "rescues": sum(1 for r in rs if r.get("meta", {}).get("rescued")),
+        "rescues_passed": sum(1 for r in rs if r.get("meta", {}).get("rescued") and r["passed"]),
         "judge_model": next(iter(judged.values()))["judge_model"] if judged else None,
         "n": n,
         "pass_rate": _pct(len(passed), n),
@@ -86,7 +93,7 @@ def render_run(s: dict) -> str:
     lines = [
         f"# HumanEvalFix (Python): {s['model']}",
         "",
-        f"Run `{s['run']}`, {s['n']} tasks, edit tool: `{s['edit_mode']}`.",
+        f"Run `{s['run']}`, {s['n']} tasks, edit tool: `{s['edit_mode']}`, strategy: `{s['strategy']}`.",
         "",
         "| Metric | Value |",
         "|---|---|",
@@ -101,6 +108,14 @@ def render_run(s: dict) -> str:
         f"| Avg tokens per task (prompt / completion) | {_f(s['avg_prompt_tokens'], '{:,.0f}')} / {_f(s['avg_completion_tokens'], '{:,.0f}')} |",
         f"| How runs ended | {', '.join(f'{k}: {v}' for k, v in sorted(s['finish_reasons'].items()))} |",
     ]
+    if s["strategy"] == "review":
+        lines += [
+            f"| Reviews / rejections | {s['reviews']} / {s['rejections']} |",
+            f"| Tasks with a rejection that still passed | {s['rejected_tasks_passed']} |",
+            f"| Reviewer edits undone | {s['reverted_edits']} |",
+        ]
+    if s["strategy"] == "rescue":
+        lines.append(f"| Handed to the rescuer / then passed | {s['rescues']} / {s['rescues_passed']} |")
     if s["judged"]:
         lines += [
             f"| Fix Quality, G-Eval (all / passed) | {_f(s['fix_quality'], '{:.2f}')} / {_f(s['fix_quality_passed'], '{:.2f}')} |",
@@ -124,14 +139,14 @@ def render_comparison(summaries: list[dict]) -> str:
     lines = [
         "# HumanEvalFix (Python): model comparison",
         "",
-        "| Model | Edit tool | Tasks | Pass@1 | False \"done\" | Verified | Avg steps | Median time | Fix Quality | Process Quality |",
-        "|---|---|---|---|---|---|---|---|---|---|",
+        "| Model | Strategy | Edit tool | Tasks | Pass@1 | False \"done\" | Verified | Avg steps | Median time | Fix Quality | Process Quality |",
+        "|---|---|---|---|---|---|---|---|---|---|---|",
     ]
     for s in sorted(summaries, key=lambda s: -s["pass_rate"]):
         lines.append(
-            f"| {s['model']} | {s['edit_mode']} | {s['n']} | **{s['pass_rate']:.1f}%** | {s['false_success']} | "
+            f"| {s['model']} | {s['strategy']} | {s['edit_mode']} | {s['n']} | **{s['pass_rate']:.1f}%** | {s['false_success']} | "
             f"{s['verified_rate']:.0f}% | {_f(s['avg_steps'])} | {_f(s['median_seconds'], '{:.0f}s')} | "
             f"{_f(s['fix_quality'], '{:.2f}')} | {_f(s['process_quality'], '{:.2f}')} |"
         )
-    lines.append(f"| {PAPER_BASELINE[0]} | – | 164 | {PAPER_BASELINE[1]}% | – | – | – | – | – | – |")
+    lines.append(f"| {PAPER_BASELINE[0]} | single | – | 164 | {PAPER_BASELINE[1]}% | – | – | – | – | – | – |")
     return "\n".join(lines) + "\n"

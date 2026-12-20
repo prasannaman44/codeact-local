@@ -210,6 +210,18 @@ class DockerRuntime:
         if code != 0:
             raise SandboxError(f"Could not copy the workspace in: {out}")
 
+    def read_tree(self, max_file_bytes: int = 200_000) -> dict[str, str]:
+        """Snapshot the regular files in /workspace as {relative path: text}."""
+        code, out, _ = self._exec_raw(["tar", "-c", "-C", "/workspace", "."], None, 30)
+        if code != 0:
+            return {}
+        tree = {}
+        with tarfile.open(fileobj=io.BytesIO(out), mode="r:") as tar:
+            for m in tar:
+                if m.isfile() and m.size <= max_file_bytes:
+                    tree[posixpath.normpath(m.name)] = tar.extractfile(m).read().decode(errors="replace")
+        return tree
+
     def download(self, dest: Path, max_bytes: int = 64 * 1024 * 1024) -> list[str]:
         """Copy /workspace out to dest on the host. Returns the files written.
 

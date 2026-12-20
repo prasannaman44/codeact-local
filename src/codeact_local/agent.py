@@ -11,6 +11,7 @@ import re
 
 from .events import (
     Action,
+    AgentDelegateObservation,
     CmdOutputObservation,
     CmdRunAction,
     ErrorObservation,
@@ -129,6 +130,12 @@ def system_prompt(edit_mode: str = "replace", use_example: bool = True) -> str:
     return text
 
 
+# Ollama's qwen3 template appends " /no_think" to the last user message when
+# thinking is off. If that message ends with tool output, the model reads the
+# token as part of the file (we saw it "fix" a `/no_think` that wasn't there).
+# Ending every prompt with a line of our own keeps the token out of the data.
+END_OF_TURN = "\n\n(Reply with your next action.)"
+
 TAGS = ("bash", "python", "finish")
 STOP_SEQUENCES = [f"</{t}>" for t in TAGS] + ["\nOBSERVATION", "\nUSER:"]
 
@@ -202,6 +209,8 @@ def render_observation(obs: Observation, limit: int) -> str:
         return f"OBSERVATION (exit code {obs.exit_code}):\n{body}"
     if isinstance(obs, ErrorObservation):
         return f"ERROR:\n{body}"
+    if isinstance(obs, AgentDelegateObservation):
+        return f"MESSAGE FROM THE {obs.target.upper()}:\n{body}"
     return f"OBSERVATION:\n{body}"
 
 
@@ -213,10 +222,16 @@ class CodeActAgent:
         max_history_chars: int = 30000,
         use_example: bool = True,
         edit_mode: str = "replace",
+        name: str = "coder",
+        role_prompt: str = "",
     ) -> None:
+        """`name` selects this agent's conversation in a shared event stream;
+        `role_prompt`, if given, is appended to the system prompt."""
         if edit_mode not in EDIT_HELP:
             raise ValueError(f"edit_mode must be one of {list(EDIT_HELP)}")
         self.llm = llm
+        self.name = name
+        self.role_prompt = role_prompt
         self.edit_mode = edit_mode
         self.max_obs_chars = max_obs_chars
         self.max_history_chars = max_history_chars
@@ -224,15 +239,20 @@ class CodeActAgent:
 
     def build_messages(self, state: State) -> list[dict]:
         system = system_prompt(self.edit_mode, self.use_example)
+        if self.role_prompt:
+            system += "\n" + self.role_prompt
         turns: list[dict] = []
-        for e in state.stream:
+        for e in state.stream.view(self.name):
             if isinstance(e, Action) and e.source == "agent":
                 turns.append({"role": "assistant", "content": render_action(e)})
             elif isinstance(e, MessageAction):  # a user message
                 turns.append({"role": "user", "content": e.content})
             elif isinstance(e, Observation):
                 turns.append({"role": "user", "content": render_observation(e, self.max_obs_chars)})
-        return [{"role": "system", "content": system}] + self.condense(turns)
+        msgs = [{"role": "system", "content": system}] + self.condense(turns)
+        if msgs[-1]["role"] == "user":
+            msgs[-1] = {**msgs[-1], "content": msgs[-1]["content"] + END_OF_TURN}
+        return msgs
 
     def condense(self, turns: list[dict]) -> list[dict]:
         """Keep the task and the most recent turns within the character budget.
@@ -267,6 +287,7 @@ class CodeActAgent:
         state.completion_tokens += resp.completion_tokens
         state.llm_seconds += resp.seconds
         action, fallback = parse_action(resp.content)
+        action.agent = self.name
         if fallback:
             state.format_fallbacks += 1
         return action

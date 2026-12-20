@@ -111,3 +111,17 @@ def test_controller_nudges_when_no_action_then_finishes():
     state = run_agent("task", agent, _EchoRuntime(), max_steps=10)
     assert state.finish_reason == "finished" and state.steps == 2
     assert state.prompt_tokens == 20
+
+
+def test_prompt_never_ends_with_raw_tool_output():
+    # Ollama appends " /no_think" to the last user message; it must not land in file content.
+    from codeact_local.agent import END_OF_TURN
+
+    agent = CodeActAgent(_NoLLM(), use_example=False)
+    state = State()
+    state.stream.add(MessageAction(source="user", content="TASK"))
+    state.stream.add(CmdRunAction(command="cat a.py"))
+    state.stream.add(CmdOutputObservation(content="return x", command="cat a.py", exit_code=0))
+    msgs = agent.build_messages(state)
+    assert msgs[-1]["content"].endswith(END_OF_TURN)
+    assert "return x" + END_OF_TURN in msgs[-1]["content"]

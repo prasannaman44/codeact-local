@@ -26,7 +26,7 @@ from typing import Callable
 import httpx
 
 from ..agent import CodeActAgent
-from ..controller import run_agent
+from ..multiagent import make_agents, run_strategy
 from ..events import (
     CmdOutputObservation,
     CmdRunAction,
@@ -198,11 +198,15 @@ def transcript(state: State, limit: int = 8000) -> str:
     from ..agent import render_action, render_observation
     from ..events import Action, Observation
 
+    from ..events import AgentDelegateAction
+
     parts, step = [], 0
     for e in list(state.stream)[1:]:
-        if isinstance(e, Action) and e.source == "agent":
+        if isinstance(e, AgentDelegateAction):
+            parts.append(f"=== HANDOFF: {e.agent} -> {e.target} ({e.reason}) ===")
+        elif isinstance(e, Action) and e.source == "agent":
             step += 1
-            parts.append(f"--- STEP {step}: AGENT ---\n{render_action(e)}")
+            parts.append(f"--- STEP {step}: {e.agent.upper()} ---\n{render_action(e)}")
         elif isinstance(e, Observation):
             parts.append(render_observation(e, 600))
     text = "\n".join(parts)
@@ -274,11 +278,13 @@ class TaskResult:
     transcript: str
     error: str = ""
     suspicious: list = field(default_factory=list)
+    strategy: str = "single"
+    meta: dict = field(default_factory=dict)
 
 
 def run_task(
     task: dict,
-    agent: CodeActAgent,
+    agents: dict[str, CodeActAgent],
     run_dir: Path,
     max_steps: int,
     image: str,
@@ -292,9 +298,12 @@ def run_task(
     with DockerRuntime(image=image, timeout=timeout) as rt:
         rt.write_file("solution.py", buggy)
         rt.write_file("test_solution.py", tests)
-        state = run_agent(
-            TASK_PROMPT.format(entry_point=task["entry_point"]),
-            agent, rt, max_steps=max_steps, on_event=on_event,
+        strategy = (
+            "review" if "reviewer" in agents else "rescue" if "rescuer" in agents else "single"
+        )
+        state = run_strategy(
+            strategy, TASK_PROMPT.format(entry_point=task["entry_point"]),
+            agents, rt, max_steps=max_steps, on_event=on_event,
         )
         # Read results through the container, never from a host path.
         final = rt.read_file("solution.py") or ""
@@ -327,6 +336,8 @@ def run_task(
         transcript=transcript(state),
         error=state.error,
         suspicious=suspicious_additions(diff),
+        strategy=state.meta.get("strategy", "single"),
+        meta={k: v for k, v in state.meta.items() if k != "strategy"},
     )
 
 
@@ -344,6 +355,7 @@ def run_eval(
     think: bool = False,
     use_example: bool = True,
     edit_mode: str = "replace",
+    strategy: str = "single",
     data_path: Path = DEFAULT_DATA,
     log: Callable[[str], None] = lambda s: print(s, flush=True),
 ) -> Path:
@@ -356,12 +368,12 @@ def run_eval(
     tasks = load_tasks(data_path, limit, task_ids, shuffle_seed)
     llm = OllamaClient(model, temperature=temperature, num_ctx=num_ctx, think=think)
     llm.ping()
-    agent = CodeActAgent(llm, use_example=use_example, edit_mode=edit_mode)
+    agents = make_agents(strategy, llm, edit_mode, use_example)
 
     config = dict(
         benchmark="humanevalfix-python", model=model, max_steps=max_steps, image=image,
         timeout=timeout, temperature=temperature, num_ctx=num_ctx, think=think,
-        use_example=use_example, edit_mode=edit_mode, n_tasks=len(tasks), limit=limit, task_ids=task_ids,
+        use_example=use_example, edit_mode=edit_mode, strategy=strategy, n_tasks=len(tasks), limit=limit, task_ids=task_ids,
         shuffle_seed=shuffle_seed, started=time.strftime("%Y-%m-%d %H:%M:%S"),
     )
     (run_dir / "config.json").write_text(json.dumps(config, indent=2))
@@ -377,7 +389,7 @@ def run_eval(
     for i, task in enumerate(tasks, 1):
         if task["task_id"] in done:
             continue
-        res = run_task(task, agent, run_dir, max_steps, image, timeout)
+        res = run_task(task, agents, run_dir, max_steps, image, timeout)
         passed += res.passed
         with results_path.open("a") as f:
             f.write(json.dumps(asdict(res)) + "\n")

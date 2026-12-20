@@ -18,6 +18,7 @@ from typing import Callable
 @dataclass(kw_only=True)
 class Event:
     source: str = "agent"  # "agent", "user" or "environment"
+    agent: str = "coder"  # whose conversation this event belongs to
     timestamp: float = field(default_factory=time.time)
 
     def to_dict(self) -> dict:
@@ -55,6 +56,16 @@ class FinishAction(Action):
     summary: str = ""
 
 
+@dataclass(kw_only=True)
+class AgentDelegateAction(Action):
+    """Hands a subtask to another agent (paper, section 2.4)."""
+
+    source: str = "controller"
+    target: str
+    task: str
+    reason: str = ""
+
+
 # ----------------------------------------------------------- observations
 
 
@@ -80,6 +91,14 @@ class ErrorObservation(Observation):
     pass
 
 
+@dataclass(kw_only=True)
+class AgentDelegateObservation(Observation):
+    """What a delegate reported back."""
+
+    target: str
+    outcome: str  # approved | rejected | took_over | ...
+
+
 # ------------------------------------------------------------ event stream
 
 
@@ -99,8 +118,15 @@ class EventStream:
             fn(event)
         return event
 
-    def actions(self) -> list[Action]:
-        return [e for e in self.events if isinstance(e, Action) and e.source == "agent"]
+    def actions(self, agent: str | None = None) -> list[Action]:
+        return [
+            e for e in self.events
+            if isinstance(e, Action) and e.source == "agent" and (agent is None or e.agent == agent)
+        ]
+
+    def view(self, agent: str) -> list[Event]:
+        """The events one agent sees: only its own conversation."""
+        return [e for e in self.events if e.agent == agent]
 
     def __iter__(self):
         return iter(self.events)
@@ -118,8 +144,9 @@ class EventStream:
 EVENT_TYPES = {
     cls.__name__: cls
     for cls in (
-        CmdRunAction, IPythonRunAction, MessageAction, FinishAction,
+        CmdRunAction, IPythonRunAction, MessageAction, FinishAction, AgentDelegateAction,
         CmdOutputObservation, IPythonOutputObservation, ErrorObservation,
+        AgentDelegateObservation,
     )
 }
 
@@ -146,3 +173,4 @@ class State:
     format_fallbacks: int = 0  # responses with no tag that we parsed from a code fence
     finish_reason: str = ""  # finished | max_steps | stuck | no_action | error
     error: str = ""
+    meta: dict = field(default_factory=dict)  # strategy bookkeeping (reviews, rescues, ...)
