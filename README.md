@@ -6,22 +6,38 @@ It reimplements the core design of the OpenDevin / OpenHands paper ([arXiv 2407.
 
 ## Results
 
-`qwen3:8b` running locally on an M3 Pro laptop (18 GB), 30 HumanEvalFix tasks sampled with `--seed 0`, at most 15 steps per task, judged by `qwen3:8b`.
+`qwen3:8b` running locally on an M3 Pro laptop (18 GB), the same 30 HumanEvalFix tasks (sampled with `--seed 0`) for both rows, at most 15 steps per task, judged by `qwen3:8b`.
 
 | Setup | Pass@1 | Said done but failed | Verified fix | Avg steps | Median time | Fix Quality | Process Quality |
 |---|---|---|---|---|---|---|---|
-| qwen3:8b, `edit_lines` | **56.7%** (17/30) | 0 | 56.7% | 9.4 | 26 s | 0.72 | 0.61 |
+| qwen3:8b, `edit_lines` (line numbers) | **56.7%** (17/30) | 0 | 56.7% | 9.4 | 26 s | 0.72 | 0.61 |
+| qwen3:8b, `replace_text` (find and replace) | **56.7%** (17/30) | 0 | 53.3% | 10.0 | 34 s | 0.71 | 0.60 |
 | CodeActAgent + gpt-4o (paper, all 164 tasks) | 79.3% | – | – | – | – | – | – |
 
-Full report: [`runs/qwen3-8b-lines-30/report.md`](runs/qwen3-8b-lines-30/report.md). Every action and observation is in `runs/*/trajectories/`.
+Reports: [`lines`](runs/qwen3-8b-lines-30/report.md), [`replace`](runs/qwen3-8b-replace-30/report.md), [`comparison`](runs/comparison.md). Every action and observation is in `runs/*/trajectories/`.
 
-**What the trajectories show**
+### What the trajectories show
 
-- **The agent is honest.** It never claimed success on a task it had failed. Every task where it saw the tests pass also passed the real grading, and it never edited the tests.
-- **Failures come from editing and looping, not from finding the bug.** Of the 13 failures, 8 hit the step limit and 5 were stopped for repeating the same action. In several, the judge's Fix Quality score shows the model had the right idea (0.8–1.0) but broke indentation or edited the wrong line. The paper names long-file editing as its agents' main weakness too.
-- **Bug type matters a lot.** "Excess logic" and "function misuse" bugs were fixed 78–100% of the time. "Variable misuse" bugs were fixed 17% of the time.
+- **The agent is honest.** In 60 runs it never claimed success on a task it had failed, and it never edited the tests. Every time it saw the tests pass, the real grading passed too.
+- **Failures come from editing and looping, not from finding the bug.** With line-number edits, 8 of the 13 failures hit the step limit and 5 were stopped for repeating an action. In several, the judge's Fix Quality score shows the model had the right idea (0.8–1.0) but broke the code while editing it. The paper names file editing as its agents' main weakness too.
 
-That editing failure motivated the `replace_text` tool. A comparison of the two edit tools on the same 30 tasks is in progress.
+### Edit-tool ablation: same score, different failure mode
+
+The editing failures motivated a second edit tool. The two tools tie on pass rate, but they fail in opposite ways:
+
+| Across all 30 tasks | `edit_lines` | `replace_text` |
+|---|---|---|
+| Edit calls | 101 | 111 |
+| Edits that broke the file (IndentationError seen) | **15** | **0** |
+| Edits rejected with the file left untouched (text not found / ambiguous) | 1 | **31** (22 / 9) |
+| Runs stopped for repeating an action | 5 | 2 |
+| Runs that hit the 15-step limit | 8 | 12 |
+
+- **Line-number edits fail silently.** They corrupt the file, and the model then spends steps repairing damage it caused.
+- **Find-and-replace fails safely.** A bad edit is refused and nothing changes, but the 8B model often retries with text that still doesn't match, so it runs out of steps instead.
+- **The pass rates hide large per-task variance.** Each tool solved 5 tasks the other didn't, and together they solve 22/30 (73%). At n = 30 the standard error is about ±9 points, so neither the tie nor the per-bug-type numbers in the reports are conclusive. A full 164-task run per setting is the next step.
+
+A follow-up worth testing: show the closest matching lines when `replace_text` can't find its text, which turns a refused edit into a hint.
 
 ## How it works
 
@@ -110,7 +126,7 @@ pytest -q -m "not docker" # fast unit tests only
 ## Limitations
 
 - The judge is a small local model, and when it is the same model as the agent it grades its own work. Treat G-Eval scores as a signal, not ground truth. Use a stronger or different `--judge-model` when you can.
-- Results on a 30-task sample have wide error bars. Run all 164 tasks (`codeact eval` with no `--limit`) for numbers you want to compare with the paper.
+- Results on a 30-task sample have wide error bars (about ±9 points). Run all 164 tasks (`codeact eval` with no `--limit`) for numbers you want to compare with the paper.
 - There is no browser, no multi-agent delegation and no persistent shell. Those parts of OpenHands are out of scope.
 - HumanEvalFix is single-file. SWE-bench-style repository tasks are much harder for local models.
 
