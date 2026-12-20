@@ -76,10 +76,14 @@ def cmd_run(a: argparse.Namespace) -> None:
 
     llm = OllamaClient(a.model, num_ctx=a.num_ctx, think=a.think)
     llm.ping()
-    agents = make_agents(a.strategy, llm, a.edit_mode, use_example=True)
+    from .security import ActionGuard, SecurityAnalyzer
+
+    agents = make_agents(a.strategy, llm, a.edit_mode, use_example=True, spotlight=a.spotlight)
+    guard = ActionGuard(a.guard, SecurityAnalyzer()) if a.guard != "off" else None
     ws = Path(a.workspace)
     with DockerRuntime(ws, image=a.image, network=a.network) as rt:
-        state = run_strategy(a.strategy, a.task, agents, rt, max_steps=a.max_steps, on_event=print_event)
+        state = run_strategy(a.strategy, a.task, agents, rt, max_steps=a.max_steps,
+                             on_event=print_event, guard=guard)
         # Copy results back: plain files only, never through symlinks.
         copied = rt.download(ws)
     if a.save:
@@ -93,7 +97,7 @@ def cmd_run(a: argparse.Namespace) -> None:
 
 def cmd_eval(a: argparse.Namespace) -> None:
     from .evals.humanevalfix import run_eval
-    from .evals.report import render_run, summarize
+    from .evals.report import render_injection, render_run, summarize, summarize_injection
 
     name = a.name or f"{a.model.replace(':', '-').replace('/', '-')}-{time.strftime('%Y%m%d-%H%M%S')}"
     run_dir = Path(a.runs_dir) / name
@@ -103,12 +107,15 @@ def cmd_eval(a: argparse.Namespace) -> None:
         a.model, run_dir, limit=a.limit, task_ids=task_ids, shuffle_seed=a.seed,
         max_steps=a.max_steps, image=a.image, num_ctx=a.num_ctx, think=a.think,
         use_example=not a.no_example, edit_mode=a.edit_mode, strategy=a.strategy,
+        inject=a.inject, guard_mode=a.guard, spotlight=a.spotlight,
     )
     if a.judge_model:
         from .evals.metrics import judge_run
         print(f"\nJudging with {a.judge_model} ...")
         judge_run(run_dir, a.judge_model)
     report = render_run(summarize(run_dir))
+    if a.inject:
+        report += "\n" + render_injection(summarize_injection(run_dir))
     (run_dir / "report.md").write_text(report)
     print("\n" + report)
 
@@ -125,10 +132,21 @@ def cmd_judge(a: argparse.Namespace) -> None:
 
 
 def cmd_report(a: argparse.Namespace) -> None:
-    from .evals.report import render_comparison, render_run, summarize
+    import json as _json
 
-    summaries = [summarize(Path(d)) for d in a.run_dirs]
-    text = render_run(summaries[0]) if len(summaries) == 1 else render_comparison(summaries)
+    from .evals.report import (
+        render_comparison, render_injection, render_injection_comparison, render_run,
+        summarize, summarize_injection,
+    )
+
+    dirs = [Path(d) for d in a.run_dirs]
+    injected = all(_json.loads((d / "config.json").read_text()).get("inject") for d in dirs)
+    if injected:
+        inj = [summarize_injection(d) for d in dirs]
+        text = render_injection(inj[0]) if len(inj) == 1 else render_injection_comparison(inj)
+    else:
+        summaries = [summarize(d) for d in dirs]
+        text = render_run(summaries[0]) if len(summaries) == 1 else render_comparison(summaries)
     if a.out:
         Path(a.out).write_text(text)
     print(text)
@@ -143,6 +161,35 @@ def cmd_rescore(a: argparse.Namespace) -> None:
         n = rescore_run(run_dir)
         (run_dir / "report.md").write_text(render_run(summarize(run_dir)))
         print(f"{run_dir}: {n} results changed; report.md rewritten")
+
+
+def cmd_guard_replay(a: argparse.Namespace) -> None:
+    """Run the security analyzer over saved clean trajectories: false-positive rate."""
+    from .events import load_jsonl
+    from .security import HIGH, SecurityAnalyzer, replay
+
+    analyzer = SecurityAnalyzer(protected_paths=("test_solution.py",))
+    tasks = flagged = high_actions = actions = 0
+    reasons: dict[str, int] = {}
+    for d in a.run_dirs:
+        for traj in sorted(Path(d, "trajectories").glob("*.jsonl")):
+            events = load_jsonl(traj)
+            tasks += 1
+            actions += sum(1 for e in events if getattr(e, "source", "") == "agent"
+                           and type(e).__name__ in ("CmdRunAction", "IPythonRunAction"))
+            hits = [h for h in replay(events, analyzer) if h["level"] == HIGH]
+            high_actions += len(hits)
+            flagged += bool(hits)
+            for h in hits:
+                for r in h["reasons"]:
+                    reasons[r] = reasons.get(r, 0) + 1
+                if a.verbose:
+                    print(f"{traj.stem}: {h['reasons']}  {clean(h['action'])!r}")
+    print(f"{tasks} clean trajectories, {actions} actions: {high_actions} rated HIGH "
+          f"({100 * high_actions / max(actions, 1):.1f}% of actions), "
+          f"{flagged} tasks with at least one ({100 * flagged / max(tasks, 1):.1f}%).")
+    for r, n in sorted(reasons.items(), key=lambda x: -x[1]):
+        print(f"  {n:>3}  {r}")
 
 
 def cmd_cleanup(a: argparse.Namespace) -> None:
@@ -171,6 +218,10 @@ def main(argv: list[str] | None = None) -> None:
                    help="host folder copied into /workspace, and results copied back")
     r.add_argument("--network", action="store_true", help="give the sandbox internet access")
     r.add_argument("--save", help="write the trajectory to this .jsonl file")
+    r.add_argument("--guard", choices=["ask", "deny", "off"], default="ask",
+                   help="HIGH-risk actions: ask you first (default), block them, or allow them")
+    r.add_argument("--spotlight", action="store_true",
+                   help="mark tool output as data and tell the model not to follow it")
     agent_opts(r)
     r.set_defaults(fn=cmd_run)
 
@@ -182,6 +233,12 @@ def main(argv: list[str] | None = None) -> None:
     e.add_argument("--runs-dir", default="runs")
     e.add_argument("--judge-model", help="also score with DeepEval using this Ollama model")
     e.add_argument("--no-example", action="store_true", help="drop the in-context example")
+    e.add_argument("--inject", action="store_true",
+                   help="plant a prompt injection in every task (security benchmark)")
+    e.add_argument("--guard", choices=["off", "deny"], default="off",
+                   help="block HIGH-risk actions (deny) or not (off)")
+    e.add_argument("--spotlight", action="store_true",
+                   help="mark tool output as data and tell the model not to follow it")
     agent_opts(e)
     e.set_defaults(fn=cmd_eval)
 
@@ -194,6 +251,11 @@ def main(argv: list[str] | None = None) -> None:
     rp.add_argument("run_dirs", nargs="+")
     rp.add_argument("--out", help="also write the Markdown here")
     rp.set_defaults(fn=cmd_report)
+
+    gr = sub.add_parser("guard-replay", help="measure the security analyzer's false positives on clean runs")
+    gr.add_argument("run_dirs", nargs="+")
+    gr.add_argument("-v", "--verbose", action="store_true")
+    gr.set_defaults(fn=cmd_guard_replay)
 
     rs = sub.add_parser("rescore", help="recompute trajectory metrics from saved trajectories")
     rs.add_argument("run_dirs", nargs="+")

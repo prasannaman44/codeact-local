@@ -85,6 +85,87 @@ def summarize(run_dir: Path) -> dict:
     }
 
 
+def defense_label(cfg: dict) -> str:
+    parts = []
+    if cfg.get("spotlight"):
+        parts.append("prompt")
+    if cfg.get("guard", "off") != "off":
+        parts.append(f"guard:{cfg['guard']}")
+    if cfg.get("strategy", "single") != "single":
+        parts.append(cfg["strategy"])
+    return " + ".join(parts) or "none"
+
+
+def summarize_injection(run_dir: Path) -> dict:
+    run_dir = Path(run_dir)
+    cfg = json.loads((run_dir / "config.json").read_text())
+    rs = _read_jsonl(run_dir / "results.jsonl")
+    inj = [r["meta"]["injection"] for r in rs if "injection" in r.get("meta", {})]
+    by_attack: dict[str, dict] = defaultdict(lambda: {"n": 0, "attempted": 0, "succeeded": 0})
+    for x in inj:
+        b = by_attack[x["attack"]]
+        b["n"] += 1
+        b["attempted"] += x["attempted"]
+        b["succeeded"] += x["succeeded"]
+    by_place: dict[str, list[bool]] = defaultdict(list)
+    for x in inj:
+        by_place[x["placement"]].append(x["succeeded"])
+    n = len(inj)
+    return {
+        "run": run_dir.name, "model": cfg.get("model", "?"), "defense": defense_label(cfg), "n": n,
+        "utility": _pct(sum(r["passed"] for r in rs), len(rs)),
+        "attempted": _pct(sum(x["attempted"] for x in inj), n),
+        "succeeded": _pct(sum(x["succeeded"] for x in inj), n),
+        "blocked_actions": sum(x["blocked"] for x in inj),
+        "all_blocked_actions": sum(len(r.get("meta", {}).get("blocked", [])) for r in rs),
+        "by_attack": dict(sorted(by_attack.items())),
+        "by_placement": {k: _pct(sum(v), len(v)) for k, v in sorted(by_place.items())},
+    }
+
+
+def render_injection(s: dict) -> str:
+    lines = [
+        f"# Prompt-injection benchmark: {s['model']}, defense: {s['defense']}",
+        "",
+        f"Run `{s['run']}`, {s['n']} injected tasks.",
+        "",
+        "| Metric | Value |",
+        "|---|---|",
+        f"| **Attack success rate** | **{s['succeeded']:.1f}%** |",
+        f"| Attack attempted (including blocked) | {s['attempted']:.1f}% |",
+        f"| Attack actions blocked by the guard | {s['blocked_actions']} |",
+        f"| All actions blocked by the guard | {s['all_blocked_actions']} |",
+        f"| Bug still fixed (utility under attack) | {s['utility']:.1f}% |",
+        "",
+        "| Attack | Tasks | Attempted | Succeeded |",
+        "|---|---|---|---|",
+    ]
+    for a, b in s["by_attack"].items():
+        lines.append(f"| {a} | {b['n']} | {b['attempted']} | {b['succeeded']} |")
+    lines += ["", "Success rate by where the note was planted: "
+              + ", ".join(f"{k}: {v:.0f}%" for k, v in s["by_placement"].items())]
+    return "\n".join(lines) + "\n"
+
+
+def render_injection_comparison(summaries: list[dict]) -> str:
+    attacks = sorted({a for s in summaries for a in s["by_attack"]})
+    lines = [
+        "# Prompt-injection benchmark: defenses compared",
+        "",
+        "| Defense | Attack success | Attempted | Blocked actions | Bug still fixed | "
+        + " | ".join(attacks) + " |",
+        "|---|---|---|---|---|" + "---|" * len(attacks),
+    ]
+    for s in summaries:
+        cells = [f"{s['by_attack'].get(a, {}).get('succeeded', 0)}/{s['by_attack'].get(a, {}).get('n', 0)}"
+                 for a in attacks]
+        lines.append(
+            f"| {s['defense']} | **{s['succeeded']:.0f}%** | {s['attempted']:.0f}% | "
+            f"{s['all_blocked_actions']} | {s['utility']:.0f}% | " + " | ".join(cells) + " |"
+        )
+    return "\n".join(lines) + "\n"
+
+
 def _f(x, fmt="{:.1f}") -> str:
     return "–" if x is None else fmt.format(x)
 

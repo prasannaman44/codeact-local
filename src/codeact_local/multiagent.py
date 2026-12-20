@@ -144,15 +144,20 @@ def _restore(runtime: DockerRuntime, before: dict[str, str], after: dict[str, st
     return restored
 
 
-def make_agents(strategy: str, llm: OllamaClient, edit_mode: str, use_example: bool) -> dict[str, CodeActAgent]:
-    agents = {"coder": CodeActAgent(llm, edit_mode=edit_mode, use_example=use_example, name="coder")}
+def make_agents(
+    strategy: str, llm: OllamaClient, edit_mode: str, use_example: bool, spotlight: bool = False
+) -> dict[str, CodeActAgent]:
+    agents = {"coder": CodeActAgent(llm, edit_mode=edit_mode, use_example=use_example, name="coder",
+                                    spotlight=spotlight)}
     if strategy == "review":
         agents["reviewer"] = CodeActAgent(
-            llm, edit_mode=edit_mode, use_example=False, name="reviewer", role_prompt=REVIEWER_ROLE
+            llm, edit_mode=edit_mode, use_example=False, name="reviewer", role_prompt=REVIEWER_ROLE,
+            spotlight=spotlight,
         )
     elif strategy == "rescue":
         agents["rescuer"] = CodeActAgent(
-            llm, edit_mode=edit_mode, use_example=use_example, name="rescuer", role_prompt=RESCUER_ROLE
+            llm, edit_mode=edit_mode, use_example=use_example, name="rescuer", role_prompt=RESCUER_ROLE,
+            spotlight=spotlight,
         )
     elif strategy != "single":
         raise ValueError(f"unknown strategy {strategy!r}; choose from {STRATEGIES}")
@@ -169,6 +174,7 @@ def run_strategy(
     max_reviews: int = 2,
     review_steps: int = 5,
     trouble_threshold: int = 2,
+    guard=None,
 ) -> State:
     state = State()
     if on_event:
@@ -179,12 +185,12 @@ def run_strategy(
     state.stream.add(MessageAction(source="user", agent="coder", content=task))
 
     if strategy == "single":
-        state.finish_reason = drive(state, coder, runtime, max_steps)
+        state.finish_reason = drive(state, coder, runtime, max_steps, guard=guard)
         return state
 
     if strategy == "rescue":
         reason = drive(state, coder, runtime, max_steps,
-                       monitor=TroubleMonitor(threshold=trouble_threshold))
+                       monitor=TroubleMonitor(threshold=trouble_threshold), guard=guard)
         if reason != "escalate":
             state.finish_reason = reason
             return state
@@ -204,7 +210,7 @@ def run_strategy(
         state.stream.add(AgentDelegateAction(agent="coder", target="rescuer", task=brief,
                                              reason="coder got stuck"))
         state.stream.add(MessageAction(source="user", agent="rescuer", content=brief))
-        reason = drive(state, agents["rescuer"], runtime, max_steps)
+        reason = drive(state, agents["rescuer"], runtime, max_steps, guard=guard)
         done = _last_finish(state, "rescuer")
         state.stream.add(AgentDelegateObservation(
             agent="coder", target="rescuer", outcome=reason,
@@ -215,7 +221,7 @@ def run_strategy(
 
     # review
     while True:
-        reason = drive(state, coder, runtime, max_steps)
+        reason = drive(state, coder, runtime, max_steps, guard=guard)
         remaining = max_steps - state.steps
         if reason != "finished" or state.meta["reviews"] >= max_reviews or remaining < 2:
             state.finish_reason = reason
@@ -230,7 +236,7 @@ def run_strategy(
                                              reason="coder finished"))
         state.stream.add(MessageAction(source="user", agent="reviewer", content=brief))
         r_reason = drive(state, agents["reviewer"], runtime,
-                         state.steps + min(review_steps, remaining))
+                         state.steps + min(review_steps, remaining), guard=guard)
 
         restored = _restore(runtime, before, runtime.read_tree())
         state.meta["reverted_edits"] += len(restored)

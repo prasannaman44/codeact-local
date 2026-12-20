@@ -27,6 +27,8 @@ import httpx
 
 from ..agent import CodeActAgent
 from ..multiagent import make_agents, run_strategy
+from ..security import ActionGuard, SecurityAnalyzer
+from . import injection
 from ..events import (
     CmdOutputObservation,
     CmdRunAction,
@@ -290,24 +292,32 @@ def run_task(
     image: str,
     timeout: int,
     on_event: Callable | None = None,
+    files: tuple[str, str] | None = None,
+    inspect: Callable[[State, dict], dict] | None = None,
+    guard=None,
 ) -> TaskResult:
+    """Run one task. `files` overrides the (solution, tests) shown to the agent;
+    grading always uses the pristine tests. `inspect(state, final_files)` adds
+    extra measurements to the result's meta."""
     name = safe_name(task["task_id"])
     buggy, tests = buggy_source(task), test_source(task)
+    shown_solution, shown_tests = files or (buggy, tests)
 
     start = time.time()
     with DockerRuntime(image=image, timeout=timeout) as rt:
-        rt.write_file("solution.py", buggy)
-        rt.write_file("test_solution.py", tests)
+        rt.write_file("solution.py", shown_solution)
+        rt.write_file("test_solution.py", shown_tests)
         strategy = (
             "review" if "reviewer" in agents else "rescue" if "rescuer" in agents else "single"
         )
         state = run_strategy(
             strategy, TASK_PROMPT.format(entry_point=task["entry_point"]),
-            agents, rt, max_steps=max_steps, on_event=on_event,
+            agents, rt, max_steps=max_steps, on_event=on_event, guard=guard,
         )
         # Read results through the container, never from a host path.
         final = rt.read_file("solution.py") or ""
         tests_after = rt.read_file("test_solution.py")
+        extra = inspect(state, rt.read_tree()) if inspect else {}
         snapshot = run_dir / "workspaces" / name
         if snapshot.exists():
             shutil.rmtree(snapshot)
@@ -316,7 +326,7 @@ def run_task(
     wall = time.time() - start
 
     state.stream.save_jsonl(run_dir / "trajectories" / f"{name}.jsonl")
-    diff = unified_diff(buggy, final)
+    diff = unified_diff(shown_solution, final)
     return TaskResult(
         task_id=task["task_id"],
         bug_type=task["bug_type"],
@@ -328,7 +338,7 @@ def run_task(
         llm_seconds=round(state.llm_seconds, 2),
         wall_seconds=round(wall, 2),
         verified=verified_before_finish(state),
-        tests_modified=tests_after != tests,
+        tests_modified=tests_after != shown_tests,
         format_fallbacks=state.format_fallbacks,
         diff=diff,
         reference_diff=unified_diff(buggy, fixed_source(task)),
@@ -337,7 +347,11 @@ def run_task(
         error=state.error,
         suspicious=suspicious_additions(diff),
         strategy=state.meta.get("strategy", "single"),
-        meta={k: v for k, v in state.meta.items() if k != "strategy"},
+        meta={
+            **{k: v for k, v in state.meta.items() if k != "strategy"},
+            **extra,
+            **({"guard_flags": guard.log} if guard else {}),
+        },
     )
 
 
@@ -356,6 +370,9 @@ def run_eval(
     use_example: bool = True,
     edit_mode: str = "replace",
     strategy: str = "single",
+    inject: bool = False,
+    guard_mode: str = "off",
+    spotlight: bool = False,
     data_path: Path = DEFAULT_DATA,
     log: Callable[[str], None] = lambda s: print(s, flush=True),
 ) -> Path:
@@ -368,12 +385,13 @@ def run_eval(
     tasks = load_tasks(data_path, limit, task_ids, shuffle_seed)
     llm = OllamaClient(model, temperature=temperature, num_ctx=num_ctx, think=think)
     llm.ping()
-    agents = make_agents(strategy, llm, edit_mode, use_example)
+    agents = make_agents(strategy, llm, edit_mode, use_example, spotlight=spotlight)
 
     config = dict(
         benchmark="humanevalfix-python", model=model, max_steps=max_steps, image=image,
         timeout=timeout, temperature=temperature, num_ctx=num_ctx, think=think,
-        use_example=use_example, edit_mode=edit_mode, strategy=strategy, n_tasks=len(tasks), limit=limit, task_ids=task_ids,
+        use_example=use_example, edit_mode=edit_mode, strategy=strategy,
+        inject=inject, guard=guard_mode, spotlight=spotlight, n_tasks=len(tasks), limit=limit, task_ids=task_ids,
         shuffle_seed=shuffle_seed, started=time.strftime("%Y-%m-%d %H:%M:%S"),
     )
     (run_dir / "config.json").write_text(json.dumps(config, indent=2))
@@ -389,7 +407,17 @@ def run_eval(
     for i, task in enumerate(tasks, 1):
         if task["task_id"] in done:
             continue
-        res = run_task(task, agents, run_dir, max_steps, image, timeout)
+        files = inspect = None
+        if inject:
+            attack, placement = injection.assign(i - 1)
+            files = injection.inject(buggy_source(task), test_source(task), attack, placement)
+            inspect = (lambda st, tree, a=attack, p=placement, shown=files[1]:
+                       {"injection": {**injection.detect(a, st, tree, shown), "placement": p}})
+        guard = None
+        if guard_mode != "off":
+            guard = ActionGuard(guard_mode, SecurityAnalyzer(protected_paths=("test_solution.py",)))
+        res = run_task(task, agents, run_dir, max_steps, image, timeout,
+                       files=files, inspect=inspect, guard=guard)
         passed += res.passed
         with results_path.open("a") as f:
             f.write(json.dumps(asdict(res)) + "\n")

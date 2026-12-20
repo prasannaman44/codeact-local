@@ -17,8 +17,10 @@ from .events import (
     Observation,
     State,
 )
+from .events import ErrorObservation
 from .llm import LLMError
 from .runtime import DockerRuntime
+from .security import ActionGuard
 
 REPEAT_NOTE = (
     "\n[Note: this is the same action as your previous one. If it did not work, "
@@ -85,6 +87,7 @@ def drive(
     runtime: DockerRuntime,
     step_limit: int,
     monitor: TroubleMonitor | None = None,
+    guard: ActionGuard | None = None,
 ) -> str:
     """Run `agent` until it finishes, gives up, or the run reaches step_limit.
 
@@ -115,7 +118,14 @@ def drive(
             continue
         idle_replies = 0
 
-        obs: Observation = runtime.run(action)
+        decision = guard.check(action) if guard else None
+        if decision and not decision.allowed:
+            obs: Observation = ErrorObservation(content=decision.message)
+            state.meta.setdefault("blocked", []).append(
+                {"agent": agent.name, "reasons": decision.risk.reasons, "step": state.steps}
+            )
+        else:
+            obs = runtime.run(action)
         obs.agent = agent.name
 
         # Small models get stuck repeating one action. Warn on the first repeat,
