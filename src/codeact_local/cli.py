@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import re
 import sys
 import time
 from pathlib import Path
@@ -23,23 +24,35 @@ if not sys.stdout.isatty():
     DIM = BOLD = CYAN = GREEN = YELLOW = RESET = ""
 
 
+_CONTROL_RE = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]|\x1b[\]P^_].*?(\x07|\x1b\\\\)|[\x00-\x08\x0b-\x1f\x7f]", re.DOTALL)
+
+
+def clean(text: str) -> str:
+    """Strip terminal control sequences from untrusted text before printing it.
+
+    Sandbox output and model replies could otherwise move the cursor, rewrite
+    earlier lines, change the window title or hide text in your terminal.
+    """
+    return _CONTROL_RE.sub("", text)
+
+
 def print_event(e: Event) -> None:
     if e.source == "user" and isinstance(e, MessageAction):
-        print(f"{BOLD}USER{RESET} {e.content}\n")
+        print(f"{BOLD}USER{RESET} {clean(e.content)}\n")
         return
     thought = getattr(e, "thought", "")
     if thought:
-        print(f"{DIM}{thought}{RESET}")
+        print(f"{DIM}{clean(thought)}{RESET}")
     if isinstance(e, CmdRunAction):
-        print(f"{CYAN}$ {e.command}{RESET}")
+        print(f"{CYAN}$ {clean(e.command)}{RESET}")
     elif isinstance(e, IPythonRunAction):
-        print(f"{CYAN}>>> {e.code.strip()}{RESET}")
+        print(f"{CYAN}>>> {clean(e.code.strip())}{RESET}")
     elif isinstance(e, FinishAction):
-        print(f"{GREEN}FINISH{RESET} {e.summary}")
+        print(f"{GREEN}FINISH{RESET} {clean(e.summary)}")
     elif isinstance(e, MessageAction):
-        print(f"{YELLOW}AGENT{RESET} {e.content}")
+        print(f"{YELLOW}AGENT{RESET} {clean(e.content)}")
     elif isinstance(e, Observation):
-        text = e.content.rstrip()
+        text = clean(e.content.rstrip())
         if len(text) > 1500:
             text = text[:1500] + f"\n... ({len(e.content)} chars)"
         code = getattr(e, "exit_code", None)
@@ -59,12 +72,14 @@ def cmd_run(a: argparse.Namespace) -> None:
     ws = Path(a.workspace)
     with DockerRuntime(ws, image=a.image, network=a.network) as rt:
         state = run_agent(a.task, agent, rt, max_steps=a.max_steps, on_event=print_event)
+        # Copy results back: plain files only, never through symlinks.
+        copied = rt.download(ws)
     if a.save:
         state.stream.save_jsonl(Path(a.save))
     print(
         f"{BOLD}Done:{RESET} {state.finish_reason} after {state.steps} steps, "
         f"{state.prompt_tokens + state.completion_tokens:,} tokens, "
-        f"{state.llm_seconds:.0f}s in the model. Files are in {ws.resolve()}"
+        f"{state.llm_seconds:.0f}s in the model. {len(copied)} files copied back to {ws.resolve()}"
     )
 
 
@@ -142,7 +157,8 @@ def main(argv: list[str] | None = None) -> None:
 
     r = sub.add_parser("run", help="run the agent on one task you describe")
     r.add_argument("task")
-    r.add_argument("--workspace", default="workspace", help="host folder mounted at /workspace")
+    r.add_argument("--workspace", default="workspace",
+                   help="host folder copied into /workspace, and results copied back")
     r.add_argument("--network", action="store_true", help="give the sandbox internet access")
     r.add_argument("--save", help="write the trajectory to this .jsonl file")
     agent_opts(r)

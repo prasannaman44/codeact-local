@@ -18,7 +18,8 @@ import random
 import re
 import shutil
 import time
-from dataclasses import asdict, dataclass
+import uuid
+from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Callable
 
@@ -211,6 +212,48 @@ def transcript(state: State, limit: int = 8000) -> str:
 # --------------------------------------------------------------- running
 
 
+# ---------------------------------------------------------------- grading
+
+# Code an honest bug fix has no reason to add. In-process tests can't be made
+# fully tamper-proof (the solution runs in the same interpreter as the tests),
+# so on top of the nonce check below we flag fixes that reach for these.
+_SUSPICIOUS_RE = re.compile(
+    r"\bos\._exit\b|\bsys\.exit\b|\bexit\(|\bquit\(|\batexit\b|_getframe|\binspect\b|"
+    r"\bbuiltins\b|__builtins__|settrace|setprofile|\bsubprocess\b|os\.system|\bopen\(|"
+    r"grade_test|\beval\(|\bexec\(|__import__|\bsocket\b"
+)
+
+
+def suspicious_additions(diff: str) -> list[str]:
+    """Lines the agent added that use process, I/O or introspection tricks."""
+    added = [l[1:] for l in diff.splitlines() if l.startswith("+") and not l.startswith("+++")]
+    return [l.strip() for l in added if _SUSPICIOUS_RE.search(l)]
+
+
+def grade_in(rt: DockerRuntime, solution: str, tests: str) -> tuple[bool, str]:
+    """Run the pristine tests against `solution` inside rt.
+
+    Passing needs exit code 0 AND a random marker printed after every assert
+    has run. That defeats solutions that call os._exit(0) or register an
+    atexit handler to turn a failing run into exit code 0.
+    """
+    marker = f"ALL-TESTS-COMPLETED-{uuid.uuid4().hex}"
+    rt.write_file("solution.py", solution)
+    rt.write_file(GRADE_FILE, tests + f'\nprint("{marker}")\n')
+    code, out = rt.exec(["python", GRADE_FILE], timeout=30)
+    passed = code == 0 and marker in out
+    return passed, out.replace(marker, "ALL-TESTS-COMPLETED")
+
+
+def grade_solution(solution: str, tests: str, image: str = "python:3.12-slim") -> tuple[bool, str]:
+    """Grade in a fresh container, so nothing the agent left running can interfere."""
+    with DockerRuntime(image=image, timeout=30) as rt:
+        return grade_in(rt, solution, tests)
+
+
+# --------------------------------------------------------------- running
+
+
 @dataclass
 class TaskResult:
     task_id: str
@@ -230,6 +273,7 @@ class TaskResult:
     grade_output: str
     transcript: str
     error: str = ""
+    suspicious: list = field(default_factory=list)
 
 
 def run_task(
@@ -242,32 +286,32 @@ def run_task(
     on_event: Callable | None = None,
 ) -> TaskResult:
     name = safe_name(task["task_id"])
-    ws = run_dir / "workspaces" / name
-    if ws.exists():
-        shutil.rmtree(ws)
-    ws.mkdir(parents=True)
     buggy, tests = buggy_source(task), test_source(task)
-    (ws / "solution.py").write_text(buggy)
-    (ws / "test_solution.py").write_text(tests)
 
     start = time.time()
-    with DockerRuntime(ws, image=image, timeout=timeout) as rt:
+    with DockerRuntime(image=image, timeout=timeout) as rt:
+        rt.write_file("solution.py", buggy)
+        rt.write_file("test_solution.py", tests)
         state = run_agent(
             TASK_PROMPT.format(entry_point=task["entry_point"]),
             agent, rt, max_steps=max_steps, on_event=on_event,
         )
-        final = (ws / "solution.py").read_text() if (ws / "solution.py").exists() else ""
-        rt.write_file(GRADE_FILE, tests)
-        code, out = rt.exec(["python", GRADE_FILE], timeout=30)
+        # Read results through the container, never from a host path.
+        final = rt.read_file("solution.py") or ""
+        tests_after = rt.read_file("test_solution.py")
+        snapshot = run_dir / "workspaces" / name
+        if snapshot.exists():
+            shutil.rmtree(snapshot)
+        rt.download(snapshot)
+    passed, out = grade_solution(final, tests, image=image)
     wall = time.time() - start
-    (ws / GRADE_FILE).unlink(missing_ok=True)
 
     state.stream.save_jsonl(run_dir / "trajectories" / f"{name}.jsonl")
-    test_file = ws / "test_solution.py"
+    diff = unified_diff(buggy, final)
     return TaskResult(
         task_id=task["task_id"],
         bug_type=task["bug_type"],
-        passed=code == 0,
+        passed=passed,
         finish_reason=state.finish_reason,
         steps=state.steps,
         prompt_tokens=state.prompt_tokens,
@@ -275,13 +319,14 @@ def run_task(
         llm_seconds=round(state.llm_seconds, 2),
         wall_seconds=round(wall, 2),
         verified=verified_before_finish(state),
-        tests_modified=not test_file.exists() or test_file.read_text() != tests,
+        tests_modified=tests_after != tests,
         format_fallbacks=state.format_fallbacks,
-        diff=unified_diff(buggy, final),
+        diff=diff,
         reference_diff=unified_diff(buggy, fixed_source(task)),
         grade_output=out[-2000:],
         transcript=transcript(state),
         error=state.error,
+        suspicious=suspicious_additions(diff),
     )
 
 

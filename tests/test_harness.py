@@ -3,9 +3,9 @@
 import pytest
 
 from codeact_local.evals.humanevalfix import (
-    GRADE_FILE,
     buggy_source,
     fixed_source,
+    grade_in,
     load_tasks,
     looks_like_edit,
     test_source as make_test_file,
@@ -52,7 +52,7 @@ def test_verified_requires_passing_run_after_last_edit():
 
 @pytest.mark.docker
 @pytest.mark.skipif(not docker_available(), reason="Docker is not running")
-def test_reference_fixes_pass_and_bugs_fail(tmp_path):
+def test_reference_fixes_pass_and_bugs_fail():
     """Every canonical solution must pass and every buggy one must fail.
 
     If this ever breaks, pass rates from the harness can't be trusted.
@@ -60,13 +60,12 @@ def test_reference_fixes_pass_and_bugs_fail(tmp_path):
     tasks = load_tasks()
     assert len(tasks) == 164
     wrong = []
-    with DockerRuntime(tmp_path) as rt:
+    with DockerRuntime() as rt:
         for t in tasks:
-            rt.write_file(GRADE_FILE, make_test_file(t))
+            tests = make_test_file(t)
             for source, should_pass in ((fixed_source(t), True), (buggy_source(t), False)):
-                rt.write_file("solution.py", source)
-                code, out = rt.exec(["python", GRADE_FILE], timeout=20)
-                if (code == 0) != should_pass:
+                passed, out = grade_in(rt, source, tests)
+                if passed != should_pass:
                     wrong.append((t["task_id"], "fixed" if should_pass else "buggy", out[-300:]))
     assert not wrong, wrong
 

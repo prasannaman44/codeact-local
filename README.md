@@ -57,7 +57,7 @@ flowchart LR
 |---|---|---|
 | Event stream | [`events.py`](src/codeact_local/events.py) | Every action and observation goes into one chronological log. That log is the agent's whole memory, and it is saved as a JSONL trajectory. |
 | Agent | [`agent.py`](src/codeact_local/agent.py) | `step(state) -> Action`. Rebuilds the chat from the event stream, asks the model, and parses one action out of the reply. Following CodeAct, the model acts by writing code in `<bash>` or `<python>` tags, or ends with `<finish>`. |
-| Runtime | [`runtime.py`](src/codeact_local/runtime.py) | One container per task: no network, 1 CPU, 1 GB RAM, 256 processes, a timeout on every command. The task folder is mounted at `/workspace`. |
+| Runtime | [`runtime.py`](src/codeact_local/runtime.py) | One hardened container per task: unprivileged user, no capabilities, read-only root, no network, an in-memory 64 MB `/workspace`. See [Security](#security). |
 | Agent skills | [`sandbox/skills.py`](src/codeact_local/sandbox/skills.py) | Helpers preloaded into every `<python>` action: `open_file`, `replace_text` / `edit_lines`, `search_file`, `search_dir`, `find_file`. |
 | Controller | [`controller.py`](src/codeact_local/controller.py) | Runs the loop, with a step limit, a nudge when the model replies without acting, and loop detection (a warning on a repeated action, a stop on the third). |
 | Eval harness | [`evals/`](src/codeact_local/evals) | HumanEvalFix runner, DeepEval metrics, Markdown reports. |
@@ -74,7 +74,7 @@ flowchart LR
 
 **Benchmark: HumanEvalFix (Python).** 164 functions, each with one injected bug (from [HumanEvalPack](https://huggingface.co/datasets/bigcode/humanevalpack)). The agent gets `solution.py` and `test_solution.py` and is asked to make the tests pass. This matches the OpenHands setup, where CodeActAgent with GPT-4o scored 79.3%.
 
-**Grading doesn't trust the agent.** After the agent finishes, a pristine copy of the tests is written next to its final `solution.py` and run in the sandbox. An agent that edits or deletes the tests gains nothing, and the edit is recorded. The test suite checks the grader itself: all 164 reference fixes must pass and all 164 buggy versions must fail (`tests/test_harness.py`).
+**Grading doesn't trust the agent.** After the agent finishes, its final `solution.py` is read out through the container and graded in a fresh container against a pristine copy of the tests. Passing needs exit code 0 and a random marker printed after the last assert, so `os._exit(0)` or `atexit` tricks don't count as a pass. An agent that edits or deletes the tests gains nothing, and the edit is recorded. The test suite checks the grader itself: all 164 reference fixes must pass and all 164 buggy versions must fail (`tests/test_harness.py`).
 
 **Metrics.**
 
@@ -89,6 +89,27 @@ flowchart LR
 
 The deterministic metrics are wrapped as DeepEval `BaseMetric`s, so all six run through the same interface. The judge is a local Ollama model behind a small DeepEval model adapter ([`metrics.py`](src/codeact_local/evals/metrics.py)). Pass rates always come from running the tests. The judge only scores what tests can't see.
 
+## Security
+
+The threat model is a model that is buggy, confused, or manipulated, for example by a prompt injection hidden in a file it reads. Every command it writes is treated as possibly hostile, and so is everything that comes back out of the sandbox.
+
+| Defense | What it stops |
+|---|---|
+| No host folder mounted. `/workspace` is a 64 MB in-memory disk inside the container. Files are copied in at start and out only on request. | Reading or overwriting files on your machine, including through symlinks, and filling your disk. |
+| The harness reads results through the container and refuses symlinks. Copy-out extracts only plain files, rejects `..` and absolute paths, and never writes through a symlink on the host. | A symlink like `solution.py -> ~/.ssh/id_rsa` leaking a host file into results that get published. |
+| Unprivileged user (uid 1000), `--cap-drop ALL`, `no-new-privileges`, read-only root filesystem. | Installing or modifying system files, privilege escalation, tampering with the agent's own helper code. |
+| `--network none` by default. | Downloading payloads or sending data out. |
+| 1 CPU, 1 GB memory (no swap), 256 processes, a timeout on every command. | Fork bombs, memory exhaustion, runaway loops. |
+| Grading in a fresh container, with a random completion marker. Fixes that add `os._exit`, `atexit`, `subprocess`, `open(`, introspection and similar are flagged in the report. | Leftover background processes changing the result, and solutions that fake a passing exit code. |
+| Terminal control sequences are stripped from model and sandbox output before printing. | Output that rewrites your terminal, hides text, or fakes a prompt. |
+
+Each row has an attack test in [`tests/test_security.py`](tests/test_security.py) that actually tries the attack against a live container.
+
+Limits, stated honestly:
+- The tests run in the same Python process as the solution, so a deliberately adversarial solution can still interfere with them in ways the marker can't catch. The suspicious-code flag and the G-Eval Fix Quality score are there to surface that.
+- Docker shares the host kernel. For truly untrusted code, use a VM-backed runtime such as gVisor (`--runtime=runsc`) or Firecracker.
+- `codeact run --network` turns the network on for tasks that need it. Don't combine it with untrusted inputs.
+
 ## Quickstart
 
 You need Python 3.10+, Docker and Ollama.
@@ -100,7 +121,7 @@ python -m venv .venv && source .venv/bin/activate
 pip install -e ".[dev]"
 ```
 
-Give the agent any task in a sandboxed folder:
+Give the agent any task. The folder is copied into the sandbox, and new or changed files are copied back when it finishes:
 
 ```bash
 codeact run "Write fizzbuzz.py that prints FizzBuzz for 1..30, with a pytest-free self-check, and run it" --workspace ./scratch
@@ -119,7 +140,7 @@ Each run folder holds `config.json`, `results.jsonl` (one row per task, with dif
 Tests:
 
 ```bash
-pytest -q                 # all tests, including the Docker grading check (~90 s)
+pytest -q                 # all tests, including attack tests and the Docker grading check (~3 min)
 pytest -q -m "not docker" # fast unit tests only
 ```
 

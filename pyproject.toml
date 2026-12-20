@@ -30,3 +30,4 @@ codeact_local = ["sandbox/*.py"]
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 markers = ["docker: needs a running Docker daemon"]
+asyncio_default_fixture_loop_scope = "function"
