@@ -100,3 +100,17 @@ def test_trajectory_round_trip(tmp_path):
     loaded = load_jsonl(tmp_path / "t.jsonl")
     assert [type(e) for e in loaded] == [type(e) for e in s.stream]
     assert loaded[1].thought == "look" and loaded[2].exit_code == 0
+
+
+def test_reverted_reviewer_edits_do_not_unverify():
+    from codeact_local.events import CmdOutputObservation, CmdRunAction, IPythonOutputObservation, IPythonRunAction, State
+    from codeact_local.evals.humanevalfix import verified_before_finish
+
+    s = State()
+    s.stream.add(IPythonRunAction(code='replace_text("solution.py", "a", "b")'))
+    s.stream.add(IPythonOutputObservation(content="ok", exit_code=0))
+    s.stream.add(CmdRunAction(command="python test_solution.py"))
+    s.stream.add(CmdOutputObservation(content="", command="python test_solution.py", exit_code=0))
+    s.stream.add(IPythonRunAction(code='replace_text("solution.py", "b", "c")', agent="reviewer"))
+    s.stream.add(IPythonOutputObservation(content="ok", exit_code=0, agent="reviewer"))
+    assert verified_before_finish(s)

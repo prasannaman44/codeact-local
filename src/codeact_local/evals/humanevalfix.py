@@ -140,11 +140,15 @@ def runs_tests(action) -> bool:
 
 
 def verified_before_finish(state: State) -> bool:
-    """Did the agent run the tests, and see them pass, after its last edit?"""
+    """Did the agent run the tests, and see them pass, after its last edit?
+
+    The reviewer's actions are ignored: its edits are always undone, so they
+    never change the code that gets graded.
+    """
     events = list(state.stream)
     verified = False
     for i, e in enumerate(events):
-        if not isinstance(e, (CmdRunAction, IPythonRunAction)):
+        if not isinstance(e, (CmdRunAction, IPythonRunAction)) or e.agent == "reviewer":
             continue
         if looks_like_edit(e):
             verified = False

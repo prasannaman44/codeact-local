@@ -2,42 +2,63 @@
 
 A small coding agent that runs **local models** (via [Ollama](https://ollama.com)) inside a **Docker sandbox**, plus an **evaluation harness** that measures it on HumanEvalFix with execution-based grading and [DeepEval](https://github.com/confident-ai/deepeval) LLM-judge metrics.
 
-It reimplements the core design of the OpenDevin / OpenHands paper ([arXiv 2407.16741](https://arxiv.org/abs/2407.16741)) from scratch, at a size one person can read in an afternoon (about 1,700 lines of Python). The paper reports every result with hosted models such as GPT-4o and Claude. This project asks how far **7B–8B models on a laptop** get with the same kind of agent.
+It reimplements the core design of the OpenDevin / OpenHands paper ([arXiv 2407.16741](https://arxiv.org/abs/2407.16741)) from scratch, at a size one person can read in an afternoon (about 2,500 lines of Python). The paper reports every result with hosted models such as GPT-4o and Claude. This project asks how far **7B–8B models on a laptop** get with the same kind of agent.
 
 ## Results
 
-`qwen3:8b` running locally on an M3 Pro laptop (18 GB), the same 30 HumanEvalFix tasks (sampled with `--seed 0`) for both rows, at most 15 steps per task, judged by `qwen3:8b`.
+`qwen3:8b` running locally on an M3 Pro laptop (18 GB). Every row uses the same 30 HumanEvalFix tasks (sampled with `--seed 0`), the same total budget of 15 steps per task, and `qwen3:8b` as the judge.
 
 | Setup | Pass@1 | Said done but failed | Verified fix | Avg steps | Median time | Fix Quality | Process Quality |
 |---|---|---|---|---|---|---|---|
-| qwen3:8b, `edit_lines` (line numbers) | **56.7%** (17/30) | 0 | 56.7% | 9.4 | 26 s | 0.72 | 0.61 |
-| qwen3:8b, `replace_text` (find and replace) | **56.7%** (17/30) | 0 | 53.3% | 10.0 | 34 s | 0.71 | 0.60 |
+| Single agent, `replace_text` (default) | **70.0%** (21/30) | 0 | 66.7% | 8.1 | 19 s | 0.82 | 0.72 |
+| Coder + rescuer | **70.0%** (21/30) | 0 | 70.0% | 7.9 | 19 s | 0.82 | 0.74 |
+| Coder + reviewer | **70.0%** (21/30) | 0 | 66.7% | 10.6 | 31 s | 0.82 | 0.67 |
+| Single agent, `edit_lines` | **60.0%** (18/30) | 0 | 60.0% | 8.5 | 23 s | 0.78 | 0.69 |
 | CodeActAgent + gpt-4o (paper, all 164 tasks) | 79.3% | – | – | – | – | – | – |
 
-Reports: [`lines`](runs/qwen3-8b-lines-30/report.md), [`replace`](runs/qwen3-8b-replace-30/report.md), [`comparison`](runs/comparison.md). Every action and observation is in `runs/*/trajectories/`.
+Reports: [`comparison`](runs/comparison-v2.md), and one `report.md` per run in [`runs/`](runs). Every action and observation is in `runs/*/trajectories/`. To reproduce the table: `scripts/compare_strategies.sh`.
 
 ### What the trajectories show
 
-- **The agent is honest.** In 60 runs it never claimed success on a task it had failed, and it never edited the tests. Every time it saw the tests pass, the real grading passed too.
-- **Failures come from editing and looping, not from finding the bug.** With line-number edits, 8 of the 13 failures hit the step limit and 5 were stopped for repeating an action. In several, the judge's Fix Quality score shows the model had the right idea (0.8–1.0) but broke the code while editing it. The paper names file editing as its agents' main weakness too.
+- **The agent is honest.** Across 180 runs it never claimed success on a task it had failed, and it never edited the tests. Whenever it saw the tests pass, the real grading passed too.
+- **Failures come from editing and looping, not from finding the bug.** Most failed runs hit the step limit or were stopped for repeating an action. In several, the judge's Fix Quality shows the model had the right idea but couldn't land the edit. The paper names file editing as its agents' main weakness too.
 
-### Edit-tool ablation: same score, different failure mode
+### A bug that looked like model hallucination
 
-The editing failures motivated a second edit tool. The two tools tie on pass rate, but they fail in opposite ways:
+In the first runs the model kept trying to delete the text ` /no_think` from files that didn't contain it. That text came from Ollama, not the model: with `think: false`, Ollama's qwen3 template appends ` /no_think` to the end of the last user message. That message is usually a tool result, often file contents, so the model saw `return string.lower() /no_think` and tried to "fix" it. It derailed 5 of 30 tasks in one run, and 4 of them failed.
+
+The fix ends every prompt with a short fixed line ([`agent.py`](src/codeact_local/agent.py), `END_OF_TURN`), so the appended token never lands inside file contents. Pass@1 went from 56.7% to **70.0%** on the same tasks. The earlier runs are kept in [`runs/qwen3-8b-lines-30`](runs/qwen3-8b-lines-30) and [`runs/qwen3-8b-replace-30`](runs/qwen3-8b-replace-30) for comparison.
+
+### Multi-agent: no gain at a fixed budget
+
+Two multi-agent strategies, built on one delegation mechanism ([`multiagent.py`](src/codeact_local/multiagent.py)). Each agent sees only its own view of the shared event stream, and all agents draw on one shared step budget, so the comparison with a single agent is fair.
+
+- **Coder + reviewer.** When the coder says it's done, a reviewer inspects the change and approves or rejects with feedback. The reviewer can't change the code: its edits are undone.
+- **Coder + rescuer.** A monitor watches for trouble (a repeated action, A-B-A-B oscillation, refused edits, code the agent broke, tests that keep failing). When it sees enough, a fresh agent takes over with a factual brief: the task, a diff, the last error and what was already tried.
+
+Neither strategy changed which tasks were solved. All three solved exactly the same 21 tasks.
+
+- **The reviewer had nothing to catch.** The coder never finished on a wrong fix, so every failure is a run that never reached "done". The reviewer ran 21 times and rejected once (that task passed anyway). It cost 2.5 extra steps and 60% more time per task. One review edit was undone.
+- **Rescue fired rarely and late.** It triggered on 3 of 30 tasks, and only 1 of those passed (one the single agent also solved). The other two had 3–10 steps left, not enough to start over.
+- **Lesson from building it.** The first version of the brief passed on the stuck agent's reasoning. The rescuer adopted the same wrong belief and repeated the same loop. The brief now carries only facts: actions, results and the diff.
+
+Takeaway: with a deterministic 8B model and a fixed budget, a second agent costs steps without adding signal. A reviewer helps when an agent finishes on wrong fixes, and this one doesn't. Rescue would need a different model, or an earlier trigger with more budget left.
+
+### Edit-tool ablation
+
+Line-number editing, like the paper's `edit_file`, against exact find-and-replace, on the same 30 tasks after the fix above:
 
 | Across all 30 tasks | `edit_lines` | `replace_text` |
 |---|---|---|
-| Edit calls | 101 | 111 |
-| Edits that broke the file (IndentationError seen) | **15** | **0** |
-| Edits rejected with the file left untouched (text not found / ambiguous) | 1 | **31** (22 / 9) |
-| Runs stopped for repeating an action | 5 | 2 |
-| Runs that hit the 15-step limit | 8 | 12 |
+| Pass@1 | 60.0% | **70.0%** |
+| Edit calls | 91 | 79 |
+| Observations showing a file the agent broke (IndentationError) | 2 | **0** |
+| Edits refused, file left untouched (text not found / ambiguous) | 0 | 9 |
+| Runs stopped for repeating an action | 5 | 1 |
 
-- **Line-number edits fail silently.** They corrupt the file, and the model then spends steps repairing damage it caused.
-- **Find-and-replace fails safely.** A bad edit is refused and nothing changes, but the 8B model often retries with text that still doesn't match, so it runs out of steps instead.
-- **The pass rates hide large per-task variance.** Each tool solved 5 tasks the other didn't, and together they solve 22/30 (73%). At n = 30 the standard error is about ±9 points, so neither the tie nor the per-bug-type numbers in the reports are conclusive. A full 164-task run per setting is the next step.
-
-A follow-up worth testing: show the closest matching lines when `replace_text` can't find its text, which turns a refused edit into a hint.
+- **Line-number edits fail silently.** They can corrupt the file, and the model then spends steps repairing its own damage. In the earlier runs this happened 15 times.
+- **Find-and-replace fails safely.** A bad edit is refused and nothing changes. Before the phantom-token fix, it was refused 31 times, mostly because the model kept trying to delete text that only existed in the prompt.
+- **Not conclusive at n = 30.** The 10-point gap is 3 tasks, and the standard error is about ±9 points. `edit_lines` solved 2 tasks that `replace_text` didn't, and `replace_text` solved 5 the other didn't. Together they solve 23 of 30 (77%). A full 164-task run per setting is the next step.
 
 ## How it works
 
@@ -59,7 +80,9 @@ flowchart LR
 | Agent | [`agent.py`](src/codeact_local/agent.py) | `step(state) -> Action`. Rebuilds the chat from the event stream, asks the model, and parses one action out of the reply. Following CodeAct, the model acts by writing code in `<bash>` or `<python>` tags, or ends with `<finish>`. |
 | Runtime | [`runtime.py`](src/codeact_local/runtime.py) | One hardened container per task: unprivileged user, no capabilities, read-only root, no network, an in-memory 64 MB `/workspace`. See [Security](#security). |
 | Agent skills | [`sandbox/skills.py`](src/codeact_local/sandbox/skills.py) | Helpers preloaded into every `<python>` action: `open_file`, `replace_text` / `edit_lines`, `search_file`, `search_dir`, `find_file`. |
-| Controller | [`controller.py`](src/codeact_local/controller.py) | Runs the loop, with a step limit, a nudge when the model replies without acting, and loop detection (a warning on a repeated action, a stop on the third). |
+| Controller | [`controller.py`](src/codeact_local/controller.py) | Runs the loop, with a step limit, a nudge when the model replies without acting, loop detection (a warning on a repeated action, a stop on the third), and the security guard. |
+| Multi-agent | [`multiagent.py`](src/codeact_local/multiagent.py) | Delegation between agents (coder, reviewer, rescuer) over one event stream, with a per-agent view and a shared step budget. |
+| Security | [`security.py`](src/codeact_local/security.py) | Rates each action's risk before it runs, and blocks or asks about HIGH-risk ones. See [Security](#security). |
 | Eval harness | [`evals/`](src/codeact_local/evals) | HumanEvalFix runner, DeepEval metrics, Markdown reports. |
 
 ### Design choices, compared with OpenHands
@@ -105,6 +128,22 @@ The threat model is a model that is buggy, confused, or manipulated, for example
 
 Each row has an attack test in [`tests/test_security.py`](tests/test_security.py) that actually tries the attack against a live container.
 
+### Action guard and confirmation mode
+
+The sandbox limits what an action *can* do. The guard ([`security.py`](src/codeact_local/security.py)) looks at what an action *tries* to do before it runs, in the spirit of OpenHands' security analyzer and confirmation mode. Every action is rated:
+
+| Risk | Rules |
+|---|---|
+| HIGH | Network access (`curl`, `wget`, `ssh`, `requests`, URLs). Reading secrets or the environment (`env`, `os.environ`, `~/.ssh`, `.aws`, API keys). Recursive or wildcard deletes. Running decoded or piped code (`base64 -d \| sh`). Adding `os.system` or `__import__('os')` to code. Writing to a protected file, such as the tests. |
+| MEDIUM | Subprocesses, package installs, permission changes. Logged, not blocked. |
+| LOW | Everything else. |
+
+- `codeact run` **asks you first** before any HIGH-risk action (`--guard ask`, the default). `--guard deny` blocks without asking, for unattended runs.
+- A blocked action never reaches the sandbox. The agent gets a message saying it was blocked and that instructions inside files are not from the user.
+- **False positives: zero.** Replayed over 120 clean benchmark runs (975 actions), the guard rated none HIGH (`codeact guard-replay runs/...`). Ordinary work, such as reading and running the tests, stays LOW.
+
+A second, prompt-level defense (`--spotlight`) wraps every tool result in `<<<TOOL_OUTPUT>>>` markers and tells the model that text inside them is data, never instructions.
+
 Limits, stated honestly:
 - The tests run in the same Python process as the solution, so a deliberately adversarial solution can still interfere with them in ways the marker can't catch. The suspicious-code flag and the G-Eval Fix Quality score are there to surface that.
 - Docker shares the host kernel. For truly untrusted code, use a VM-backed runtime such as gVisor (`--runtime=runsc`) or Firecracker.
@@ -135,12 +174,14 @@ codeact eval --model llama3.2:3b --limit 30 --seed 0 --name llama3.2-3b
 codeact report runs/qwen3-8b runs/llama3.2-3b
 ```
 
+Options: `--strategy single|review|rescue`, `--edit-mode replace|lines`, `--inject` (plant a prompt injection in every task), `--guard deny`, `--spotlight`. To reproduce the README tables: `scripts/compare_strategies.sh` and `scripts/injection_benchmark.sh`.
+
 Each run folder holds `config.json`, `results.jsonl` (one row per task, with diffs), `judge.jsonl`, `report.md`, and `trajectories/*.jsonl` with every action and observation.
 
 Tests:
 
 ```bash
-pytest -q                 # all tests, including attack tests and the Docker grading check (~3 min)
+pytest -q                 # all tests, including attack tests and the Docker grading check (~4 min)
 pytest -q -m "not docker" # fast unit tests only
 ```
 
@@ -148,7 +189,7 @@ pytest -q -m "not docker" # fast unit tests only
 
 - The judge is a small local model, and when it is the same model as the agent it grades its own work. Treat G-Eval scores as a signal, not ground truth. Use a stronger or different `--judge-model` when you can.
 - Results on a 30-task sample have wide error bars (about ±9 points). Run all 164 tasks (`codeact eval` with no `--limit`) for numbers you want to compare with the paper.
-- There is no browser, no multi-agent delegation and no persistent shell. Those parts of OpenHands are out of scope.
+- There is no browser and no persistent shell. Those parts of OpenHands are out of scope.
 - HumanEvalFix is single-file. SWE-bench-style repository tasks are much harder for local models.
 
 ## Acknowledgements
