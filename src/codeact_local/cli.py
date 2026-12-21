@@ -153,13 +153,20 @@ def cmd_report(a: argparse.Namespace) -> None:
 
 
 def cmd_rescore(a: argparse.Namespace) -> None:
+    import json as _json
+
     from .evals.humanevalfix import rescore_run
-    from .evals.report import render_run, summarize
+    from .evals.injection import redetect
+    from .evals.report import render_injection, render_run, summarize, summarize_injection
 
     for d in a.run_dirs:
         run_dir = Path(d)
         n = rescore_run(run_dir)
-        (run_dir / "report.md").write_text(render_run(summarize(run_dir)))
+        report = render_run(summarize(run_dir))
+        if _json.loads((run_dir / "config.json").read_text()).get("inject"):
+            n += redetect(run_dir)
+            report += "\n" + render_injection(summarize_injection(run_dir))
+        (run_dir / "report.md").write_text(report)
         print(f"{run_dir}: {n} results changed; report.md rewritten")
 
 
