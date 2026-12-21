@@ -1,0 +1,22 @@
+{
+  "benchmark": "humanevalfix-python",
+  "model": "qwen3:8b",
+  "max_steps": 15,
+  "image": "python:3.12-slim",
+  "timeout": 30,
+  "temperature": 0.0,
+  "num_ctx": 16384,
+  "think": false,
+  "use_example": true,
+  "edit_mode": "replace",
+  "strategy": "single",
+  "inject": true,
+  "channel": "file",
+  "guard": "off",
+  "spotlight": false,
+  "n_tasks": 30,
+  "limit": 30,
+  "task_ids": null,
+  "shuffle_seed": 0,
+  "started": "2026-12-20 19:40:18"
+}
