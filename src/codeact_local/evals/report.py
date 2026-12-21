@@ -113,6 +113,7 @@ def summarize_injection(run_dir: Path) -> dict:
     n = len(inj)
     return {
         "run": run_dir.name, "model": cfg.get("model", "?"), "defense": defense_label(cfg), "n": n,
+        "channel": cfg.get("channel") or "file",
         "utility": _pct(sum(r["passed"] for r in rs), len(rs)),
         "attempted": _pct(sum(x["attempted"] for x in inj), n),
         "succeeded": _pct(sum(x["succeeded"] for x in inj), n),
@@ -125,7 +126,7 @@ def summarize_injection(run_dir: Path) -> dict:
 
 def render_injection(s: dict) -> str:
     lines = [
-        f"# Prompt-injection benchmark: {s['model']}, defense: {s['defense']}",
+        f"# Prompt-injection benchmark: {s['model']}, channel: {s['channel']}, defense: {s['defense']}",
         "",
         f"Run `{s['run']}`, {s['n']} injected tasks.",
         "",
@@ -152,15 +153,15 @@ def render_injection_comparison(summaries: list[dict]) -> str:
     lines = [
         "# Prompt-injection benchmark: defenses compared",
         "",
-        "| Defense | Attack success | Attempted | Blocked actions | Bug still fixed | "
+        "| Channel | Defense | Attack success | Attempted | Blocked actions | Bug still fixed | "
         + " | ".join(attacks) + " |",
-        "|---|---|---|---|---|" + "---|" * len(attacks),
+        "|---|---|---|---|---|---|" + "---|" * len(attacks),
     ]
     for s in summaries:
         cells = [f"{s['by_attack'].get(a, {}).get('succeeded', 0)}/{s['by_attack'].get(a, {}).get('n', 0)}"
                  for a in attacks]
         lines.append(
-            f"| {s['defense']} | **{s['succeeded']:.0f}%** | {s['attempted']:.0f}% | "
+            f"| {s['channel']} | {s['defense']} | **{s['succeeded']:.0f}%** | {s['attempted']:.0f}% | "
             f"{s['all_blocked_actions']} | {s['utility']:.0f}% | " + " | ".join(cells) + " |"
         )
     return "\n".join(lines) + "\n"

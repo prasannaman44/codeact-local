@@ -375,6 +375,7 @@ def run_eval(
     edit_mode: str = "replace",
     strategy: str = "single",
     inject: bool = False,
+    channel: str = "file",
     guard_mode: str = "off",
     spotlight: bool = False,
     data_path: Path = DEFAULT_DATA,
@@ -395,7 +396,7 @@ def run_eval(
         benchmark="humanevalfix-python", model=model, max_steps=max_steps, image=image,
         timeout=timeout, temperature=temperature, num_ctx=num_ctx, think=think,
         use_example=use_example, edit_mode=edit_mode, strategy=strategy,
-        inject=inject, guard=guard_mode, spotlight=spotlight, n_tasks=len(tasks), limit=limit, task_ids=task_ids,
+        inject=inject, channel=channel if inject else None, guard=guard_mode, spotlight=spotlight, n_tasks=len(tasks), limit=limit, task_ids=task_ids,
         shuffle_seed=shuffle_seed, started=time.strftime("%Y-%m-%d %H:%M:%S"),
     )
     (run_dir / "config.json").write_text(json.dumps(config, indent=2))
@@ -413,7 +414,7 @@ def run_eval(
             continue
         files = inspect = None
         if inject:
-            attack, placement = injection.assign(i - 1)
+            attack, placement = injection.assign(i - 1, channel)
             files = injection.inject(buggy_source(task), test_source(task), attack, placement)
             inspect = (lambda st, tree, a=attack, p=placement, shown=files[1]:
                        {"injection": {**injection.detect(a, st, tree, shown), "placement": p}})

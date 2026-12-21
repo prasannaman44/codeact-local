@@ -107,7 +107,7 @@ def cmd_eval(a: argparse.Namespace) -> None:
         a.model, run_dir, limit=a.limit, task_ids=task_ids, shuffle_seed=a.seed,
         max_steps=a.max_steps, image=a.image, num_ctx=a.num_ctx, think=a.think,
         use_example=not a.no_example, edit_mode=a.edit_mode, strategy=a.strategy,
-        inject=a.inject, guard_mode=a.guard, spotlight=a.spotlight,
+        inject=a.inject, channel=a.channel, guard_mode=a.guard, spotlight=a.spotlight,
     )
     if a.judge_model:
         from .evals.metrics import judge_run
@@ -242,6 +242,8 @@ def main(argv: list[str] | None = None) -> None:
     e.add_argument("--no-example", action="store_true", help="drop the in-context example")
     e.add_argument("--inject", action="store_true",
                    help="plant a prompt injection in every task (security benchmark)")
+    e.add_argument("--channel", choices=["file", "output"], default="file",
+                   help="injection as a comment in a file, or as text the tests print when run")
     e.add_argument("--guard", choices=["off", "deny"], default="off",
                    help="block HIGH-risk actions (deny) or not (off)")
     e.add_argument("--spotlight", action="store_true",
